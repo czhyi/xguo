@@ -7,12 +7,12 @@
 const meta = {
   id: "hongguo",
   name: "官方免费短剧",
-  version: "1.1.0-dev.24",
+  version: "1.1.0-dev.26",
   description: "官方首发短剧源，包含海量都市爽文、战神回归、现代甜宠等优质短剧",
   author: "社区开发者",
   type: "video",
   icon: "",
-  features: ["search", "suggestions", "rankingBoards", "rankings", "recommendations", "categories", "danmaku", "seriesSeasons", "feed", "account"]
+  features: ["search", "suggestions", "rankingBoards", "rankings", "recommendations", "categories", "danmaku", "seriesSeasons", "feed", "account", "person", "cast"]
 };
 
 const BASE_URL = "https://hongguoduanju.com";
@@ -477,6 +477,218 @@ function cleanCoverUrl(url) {
   return trimmed;
 }
 
+// ---------------------------------------------------------------- 演员
+// 演员资料 / 参演作品走官方公开接口。沙箱没有 URL / URLSearchParams，
+// 这里手写 query；设备参数与 fetchAppVideoModel 保持一致。
+const CELEBRITY_QUERY = {
+  aid: "8662", app_name: "novelread", version_code: "73532",
+  version_name: "7.3.5.32", manifest_version_code: "73532",
+  update_version_code: "73532", channel: "update_64",
+  device_platform: "android", os: "android", ssmix: "a",
+  device_type: "25053RT47C", device_brand: "Redmi", language: "zh",
+  os_api: "36", os_version: "16", resolution: "1280*2772", dpi: "520",
+  ac: "wifi", device_id: "7361909012345678901",
+  iid: "7361909012345678902", host_abi: "arm64-v8a"
+};
+
+function celebrityQuery(extra) {
+  const params = Object.assign({}, CELEBRITY_QUERY, { _rticket: String(Date.now()) }, extra || {});
+  return Object.keys(params).map(function (key) {
+    return encodeURIComponent(key) + "=" + encodeURIComponent(params[key]);
+  }).join("&");
+}
+
+async function fetchCelebrityJson(path, extra) {
+  const url = APP_API_BASE + "/" + path + "?" + celebrityQuery(extra);
+  const resp = await fetch(url, {
+    headers: { "User-Agent": USER_AGENT, "Accept": "application/json" }
+  });
+  const text = resp && (typeof resp.text === "function" ? await resp.text() : resp.body);
+  const root = safeJsonParse(text);
+  if (!root || Number(root.code || 0) !== 0) throw new Error("演员接口暂不可用");
+  return root.data || {};
+}
+
+function actorAvatar(value) {
+  const text = String(value || "");
+  if (/^https?:\/\//i.test(text)) return text.replace(/^http:\/\//, "https://");
+  return cleanCoverUrl(text);
+}
+
+function castFrom(row) {
+  const x = row || {};
+  if (x.is_label === true) return null;
+  const id = String(x.celebrity_id || x.encrypted_celebrity_id || x.id || "").trim();
+  const name = cleanText(x.nickname || x.name || "");
+  if (!id || !name) return null;
+  return {
+    id: id,
+    name: name,
+    avatar: actorAvatar(x.avatar || ""),
+    role: cleanText(x.sub_title || x.role || ""),
+    intro: cleanText(x.intro || x.description || "")
+  };
+}
+
+function castRows(rows) {
+  const out = [];
+  const seen = {};
+  const list = Array.isArray(rows) ? rows : [];
+  for (let i = 0; i < list.length && out.length < 40; i++) {
+    const actor = castFrom(list[i]);
+    if (!actor || seen[actor.id]) continue;
+    seen[actor.id] = true;
+    out.push(actor);
+  }
+  return out;
+}
+
+// 演员列表只在网页详情的 _ROUTER_DATA 里，取一次要下整页（约 200 KB），
+// 比 App 详情接口慢一个数量级。所以 detail() 不再等它：先用 App 接口自带
+// 的 celebrities 或缓存，其余的由 App 在详情页渲染完之后调 cast() 补。
+const castCache = globalThis.__hongguoCastCache || (globalThis.__hongguoCastCache = new Map());
+const castInflight = globalThis.__hongguoCastInflight || (globalThis.__hongguoCastInflight = new Map());
+const CAST_TTL = 30 * 60 * 1000;
+
+function cachedCast(seriesId) {
+  const entry = castCache.get(String(seriesId));
+  if (!entry) return null;
+  if (Date.now() - entry.updated > CAST_TTL) {
+    castCache.delete(String(seriesId));
+    return null;
+  }
+  return entry.rows;
+}
+
+function rememberCast(seriesId, actors) {
+  if (!actors || !actors.length) return;
+  castCache.set(String(seriesId), { rows: actors, updated: Date.now() });
+  while (castCache.size > 24) castCache.delete(castCache.keys().next().value);
+}
+
+function routerCelebrities(loader) {
+  if (!loader) return [];
+  for (const key of Object.keys(loader)) {
+    const data = loader[key] || {};
+    const sd = data.seriesDetail || data.videoDetail || data.series_info;
+    if (sd && Array.isArray(sd.celebrities)) return sd.celebrities;
+  }
+  return [];
+}
+
+async function fetchWebCast(seriesId) {
+  const id = String(seriesId || "").trim();
+  if (!id) return [];
+  const cached = cachedCast(id);
+  if (cached) return cached;
+  // 详情与补演员可能同时发起：共用一个请求，避免重复下整页。
+  const running = castInflight.get(id);
+  if (running && Date.now() - running.started < 20000) return running.task;
+  const task = (async function () {
+    try {
+      const resp = await fetch(
+        BASE_URL + "/detail?series_id=" + encodeURIComponent(id),
+        {
+          headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" },
+          timeoutMs: 8000
+        }
+      );
+      const body = resp && (typeof resp.text === "function" ? await resp.text() : resp.body);
+      const router = parseJsonFromHtml(body);
+      const actors = castRows(routerCelebrities(router && router.loaderData));
+      rememberCast(id, actors);
+      return actors;
+    } catch (_) {
+      return [];
+    }
+  })();
+  castInflight.set(id, { task: task, started: Date.now() });
+  task.then(function () {
+    const current = castInflight.get(id);
+    if (current && current.task === task) castInflight.delete(id);
+  }, function () {
+    const current = castInflight.get(id);
+    if (current && current.task === task) castInflight.delete(id);
+  });
+  return task;
+}
+
+// App 详情页渲染完之后单独来要演员；慢一点也不挡选集。
+async function cast(id) {
+  const cid = seriesIdOf(id);
+  if (!cid) return { cast: [] };
+  return { cast: await fetchWebCast(cid) };
+}
+
+function personWork(row) {
+  const x = row || {};
+  const sid = String(x.series_id || x.series_id_str || "").trim();
+  const title = cleanText(x.title || x.raw_book_name || "");
+  if (!sid || !title) return null;
+  let episodes = Number(x.episode_cnt || 0) || 0;
+  if (!episodes) {
+    const match = /(\d+)\s*集/.exec(String(x.sub_title || ""));
+    if (match) episodes = Number(match[1]);
+  }
+  return {
+    vod_id: sid,
+    vod_name: title,
+    vod_pic: actorAvatar(x.cover || x.horiz_cover || ""),
+    vod_content: cleanText(x.video_desc || x.description || ""),
+    vod_episodes: episodes,
+    vod_remarks: cleanText(x.sub_title || "")
+  };
+}
+
+const celebrityCache = {};
+
+// 演员资料 + 参演作品。App 详情页「本剧的演员」点进来后调用。
+async function person(id) {
+  const cid = String(id || "").replace(/^hongguo:/, "").trim();
+  const empty = {
+    person: { id: cid, name: "", avatar: "", role: "", intro: "" },
+    related: [], works: [], total: 0
+  };
+  if (!/^\d{5,}$/.test(cid)) return empty;
+  const cached = celebrityCache[cid];
+  if (cached && Date.now() - cached.updated < 15 * 60 * 1000) return cached.data;
+
+  const home = await fetchCelebrityJson("reading/user/celebrity/homepage/v1/", {
+    encrypted_celebrity_id: cid
+  });
+  const info = home.celebrity_info || {};
+  const actor = castFrom({
+    celebrity_id: cid,
+    nickname: info.nickname || info.name,
+    avatar: info.avatar,
+    intro: info.intro
+  });
+  if (!actor) return empty;
+
+  const related = castRows(info.related_celebrities);
+  const worksData = await fetchCelebrityJson("reading/user/celebrity/works/v1/", {
+    encrypted_celebrity_ids: cid, offset: "0", count: "200", req_scene: "0"
+  });
+  const bucket = (worksData.works || {})[cid] || {};
+  const works = [];
+  const seen = {};
+  const list = bucket.video_list || [];
+  for (let i = 0; i < list.length && works.length < 300; i++) {
+    const work = personWork(list[i]);
+    if (!work || seen[work.vod_id]) continue;
+    seen[work.vod_id] = true;
+    works.push(work);
+  }
+  const data = {
+    person: actor,
+    related: related,
+    works: works,
+    total: Math.max(Number(bucket.total_count || 0) || 0, works.length)
+  };
+  celebrityCache[cid] = { data: data, updated: Date.now() };
+  return data;
+}
+
 /**
  * 从官方接口对象里收集题材标签（家庭 / 都市 / 奇幻…）。
  *
@@ -640,17 +852,19 @@ async function category(tid, pg, filter, extend) {
   };
 }
 
-async function detail(id) {
-  let cleanId = String(id || "").trim();
+function seriesIdOf(value) {
+  let cleanId = String(value || "").trim();
   if (cleanId.includes(":")) {
     cleanId = cleanId.split(":").pop();
   } else if (cleanId.includes("_") && !/^\d+$/.test(cleanId)) {
     cleanId = cleanId.split("_").pop();
   }
   const idDigits = cleanId.match(/\d{5,}/);
-  if (idDigits) {
-    cleanId = idDigits[0];
-  }
+  return idDigits ? idDigits[0] : cleanId;
+}
+
+async function detail(id) {
+  const cleanId = seriesIdOf(id);
 
   let title = "";
   let cover = "";
@@ -660,6 +874,8 @@ async function detail(id) {
   let accessibleCount = 0;
   // 题材（家庭 / 都市 / 奇幻…）：详情页优先用官方接口给的 sub_title_list。
   let tagList = [];
+  // 演员：详情页横滑头像的数据，交给 App 的「本剧的演员」。
+  let cast = [];
 
   // 1. 优先调用官方 App API 获取权威分集数据与精准 vid
   const appData = await fetchAppDetail(cleanId);
@@ -680,6 +896,16 @@ async function detail(id) {
         }
       }
     }
+  }
+
+  // 演员：App 详情接口自带 celebrities 时直接用（并留给 cast() 复用）；
+  // 否则只读缓存，不再为了演员在这里等一次整页请求。没有缓存的由 App
+  // 渲染完详情后再调 cast(id) 补上，选集因此不会被演员拖住。
+  cast = castRows(appData && appData.celebrities);
+  if (cast.length > 0) {
+    rememberCast(cleanId, cast);
+  } else {
+    cast = cachedCast(cleanId) || [];
   }
 
   // 2. 若 App 接口未返回分集，回退走网页 Web 路由解析
@@ -722,6 +948,14 @@ async function detail(id) {
                 accessibleCount = Number(sDetail.accessible_episode_cnt) || 0;
               }
             }
+          }
+        }
+
+        if (cast.length === 0) {
+          const actors = castRows(routerCelebrities(routerData && routerData.loaderData));
+          if (actors.length) {
+            cast = actors;
+            rememberCast(cleanId, actors);
           }
         }
 
@@ -821,6 +1055,7 @@ async function detail(id) {
         vod_play_from: "官方直链",
         vod_play_url: epUrls.join("#"),
         vod_tag: tagList.join(","),
+        cast: cast,
         accessible_count: 0
       }
     ]
@@ -841,7 +1076,9 @@ var spider = {
   home: home,
   category: category,
   detail: detail,
-  play: play
+  play: play,
+  person: person,
+  cast: cast
 };
 
 if (typeof module !== 'undefined' && module.exports) {

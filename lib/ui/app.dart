@@ -7,6 +7,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../app_build.dart';
 import '../app_device.dart';
+import '../background_playback.dart';
 import '../core_bridge.dart';
 import '../local_store.dart';
 import '../theme_color.dart';
@@ -44,11 +45,12 @@ class DuanjuApp extends StatefulWidget {
 
 class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
   final _navigator = GlobalKey<NavigatorState>();
+  final _backgroundPlayback = BackgroundPlaybackController();
   Color? _systemColor;
   int? _profileEpoch;
   var _television = false;
   var _phone = false;
-  (Color, bool, bool, bool)? _themeKey;
+  (Color, bool, bool)? _themeKey;
   CoverBlur? _coverBlur;
   late (ThemeData, ThemeData) _themes;
 
@@ -70,12 +72,14 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
       ..removeEarlyKeyEventHandler(_leaveTextField)
       ..removeEarlyKeyEventHandler(_scrollPage);
     WidgetsBinding.instance.removeObserver(this);
+    _backgroundPlayback.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _loadSystemColor();
+    _backgroundPlayback.syncAppLifecycle(state);
   }
 
   Future<void> _loadSystemColor() async {
@@ -207,8 +211,10 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
+    // 只监听配置窄通道：进度保存、追剧更新、下载状态这些高频回调不再
+    // 触发 MaterialApp + AppScope + 外壳整棵重建（状态重建隔离）。
     return ListenableBuilder(
-      listenable: Listenable.merge([?store]),
+      listenable: store?.appConfig ?? const _StaticListenable(),
       builder: (_, _) => _application(store),
     );
   }
@@ -221,6 +227,20 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
     if (previous == null) return;
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _navigator.currentState?.popUntil((route) => route.isFirst),
+    );
+  }
+
+  /// 锁屏、切到电视形态、切换用户资料时，把底部停靠的会话收掉。
+  void _syncBackgroundEnvironment(LocalStore? store, bool television) {
+    if (!_backgroundPlayback.active) return;
+    final locked = store == null || store.locked;
+    final profileEpoch = store?.profileEpoch;
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _backgroundPlayback.syncEnvironment(
+        locked: locked,
+        television: television,
+        profileEpoch: profileEpoch,
+      ),
     );
   }
 
@@ -238,6 +258,7 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
       unawaited(AppDevice.setTelevisionMode(television));
     }
     _television = television;
+    _syncBackgroundEnvironment(store, television);
     if (store != null) {
       _coverBlur ??= store.blurCoversButton
           ? CoverBlur.values.byName(store.blurCoversLaunch)
@@ -250,22 +271,19 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
     final seed =
         systemColor ?? Color((store?.themeColor ?? ThemeColor.orange).seed);
     final pureBlack = store?.pureBlack ?? false;
-    final slidePages = store?.slidePages ?? true;
-    if ((seed, television, pureBlack, slidePages) != _themeKey) {
-      _themeKey = (seed, television, pureBlack, slidePages);
+    if ((seed, television, pureBlack) != _themeKey) {
+      _themeKey = (seed, television, pureBlack);
       _themes = (
         AppTheme.build(
           seed,
           Brightness.light,
           television: television,
-          slidePages: slidePages,
         ),
         AppTheme.build(
           seed,
           Brightness.dark,
           television: television,
           pureBlack: pureBlack,
-          slidePages: slidePages,
         ),
       );
     }
@@ -305,6 +323,7 @@ class _DuanjuAppState extends State<DuanjuApp> with WidgetsBindingObserver {
               formFactor: formFactor,
               systemColorAvailable: _systemColor != null,
               version: widget.version,
+              backgroundPlayback: _backgroundPlayback,
               child: CoverBlurScope(
                 mode: coverBlur,
                 enabled: !television && (store?.blurCoversButton ?? false),
@@ -385,4 +404,13 @@ class _BootScreen extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// 没有 store 时的空监听器（启动中 / 启动失败）。
+class _StaticListenable extends Listenable {
+  const _StaticListenable();
+  @override
+  void addListener(VoidCallback listener) {}
+  @override
+  void removeListener(VoidCallback listener) {}
 }

@@ -19,6 +19,7 @@ import 'theme_color.dart';
 const _usersFile = LocalFiles.marker;
 const _settingsFile = 'settings.json';
 const _displayModes = {'auto', 'television', 'phone', 'pad', 'window'};
+const _incognitoModes = {'off', 'adult', 'all'};
 const _themeModes = {'light', 'dark', 'system'};
 const coverBlurLaunchModes = {'off': '关闭', 'adult': '仅限制级', 'all': '全部'};
 const _movedFlags = {
@@ -46,7 +47,6 @@ const _backupFlags = {
   'historyTab',
   'exploreBanner',
   'pureBlack',
-  'slidePages',
   'blurCoversButton',
   'blurCoversOnLaunch',
   'blurAllCovers',
@@ -62,6 +62,11 @@ Map<String, Object?> _map(Object? value) =>
 Iterable<Map<String, dynamic>> _rows(Object? value) =>
     _list(value).whereType<Map>().map(Map<String, dynamic>.from);
 
+/// 只用于「应用配置变化」的窄通道，避免高频状态回调重建整棵树。
+class _AppConfigNotifier extends ChangeNotifier {
+  void emit() => notifyListeners();
+}
+
 class LocalStore extends ChangeNotifier {
   LocalStore._(this.preferences, this.files, this._pinHasher);
 
@@ -72,6 +77,9 @@ class LocalStore extends ChangeNotifier {
   }) async {
     final store = LocalStore._(preferences, files, pinHasher ?? hashProfilePin);
     await store._initialize();
+    // 加载完成后再记基线：否则第一处 _notify() 会因为 key 是 null 而误判
+    // 「配置变了」，白重建一次整棵树。
+    store._appConfigKey = store._appConfigSignature();
     return store;
   }
 
@@ -92,6 +100,10 @@ class LocalStore extends ChangeNotifier {
   bool _disposed = false;
   bool _erased = false;
   String? _configurationError;
+
+  /// 只发「应用配置变化」的窄通道。顶层 UI 监听它，避免进度/追剧更新触发全树重建。
+  final _appConfig = _AppConfigNotifier();
+  Object? _appConfigKey;
   int _epoch = 0;
   int _failures = 0;
   DateTime _retryAfter = DateTime(2000);
@@ -307,8 +319,42 @@ class LocalStore extends ChangeNotifier {
   }
 
   void _notify() {
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    // 只有「应用外观 / 身份 / 站源」这类配置变化才唤醒整棵树。
+    //
+    // 以前任何一次 `_notify()`（保存进度、追剧更新、下载状态……）都会让
+    // `app.dart` 顶层的 ListenableBuilder 重建 MaterialApp + AppScope + 外壳，
+    // 属于典型的全树重建。现在拆成两条通道：
+    // - `appConfig`：配置签名变了才发，顶层只监听这个；
+    // - `notifyListeners()`：所有页面照旧监听，行为不变。
+    final signature = _appConfigSignature();
+    final changed = signature != _appConfigKey;
+    _appConfigKey = signature;
+    if (changed) _appConfig.emit();
+    notifyListeners();
   }
+
+  /// 只反映「会影响整棵 UI 结构 / 主题」的配置。
+  ///
+  /// 进度、追剧、下载这些高频变化不进签名——它们由页面各自监听 store 处理。
+  ///
+  /// 站源用 id 串而不是 `SourceSite.values`：后者是每次 `arrange()` 重建的
+  /// 新列表实例，放进签名里会按引用比较、永远判成「变了」，等于没隔离。
+  String _appConfigSignature() =>
+      '${locked ? 1 : 0}'
+      '|$_epoch'
+      '|$displayMode'
+      '|$themeMode'
+      '|${followSystemColor ? 1 : 0}'
+      '|${themeColor.name}'
+      '|${pureBlack ? 1 : 0}'
+      '|${blurCoversButton ? 1 : 0}'
+      '|$blurCoversLaunch'
+      '|${blurAllCovers ? 1 : 0}'
+      '|${historyTab ? 1 : 0}'
+      '|${sideBarExpanded ? 1 : 0}'
+      '|$source'
+      '|${SourceSite.values.map((site) => site.id).join(",")}';
 
   /// 已登记的本地自定义源（原生核心为准，这里只缓存展示用）。
   List<CustomSourceSite> _customSources = [];
@@ -391,6 +437,10 @@ class LocalStore extends ChangeNotifier {
       _profiles.firstWhere((profile) => profile.id == _current);
   bool get locked => _locked || _configurationError != null;
   int get profileEpoch => _epoch;
+
+  /// 窄通道：只在应用配置变化时通知。顶层 UI 监听这个而不是整个 store。
+  Listenable get appConfig => _appConfig;
+
   bool get forceLogin {
     if (_configurationError != null) return true;
     final admin = _profiles.firstWhere((profile) => profile.admin);
@@ -546,6 +596,13 @@ class LocalStore extends ChangeNotifier {
     return _displayModes.contains(value) ? value as String : 'auto';
   }
 
+  /// 无痕浏览：off / adult / all。命中的站源不落盘（观看记录、搜索记录、
+  /// 日记、本地缓存全不写），退出后自动回退到开启前的站源（#311）。
+  String get incognitoBrowse {
+    final value = _settings['incognitoBrowse'];
+    return _incognitoModes.contains(value) ? value as String : 'off';
+  }
+
   String get themeMode {
     final value = _settings['themeMode'];
     return _themeModes.contains(value) ? value as String : 'system';
@@ -590,7 +647,6 @@ class LocalStore extends ChangeNotifier {
   /// 内容直接进网格。
   bool get exploreBanner => _flag('exploreBanner', true);
   bool get pureBlack => _flag('pureBlack', false);
-  bool get slidePages => _flag('slidePages', true);
   bool get blurCoversButton => _flag('blurCoversButton', false);
   String get blurCoversLaunch => switch (_settings['blurCoversLaunch']) {
     final String mode when coverBlurLaunchModes.containsKey(mode) => mode,
@@ -719,6 +775,10 @@ class LocalStore extends ChangeNotifier {
   Future<void> setThemeMode(String value) => _themeModes.contains(value)
       ? _setting('themeMode', value)
       : Future.value();
+  Future<void> setIncognitoBrowse(String value) =>
+      _incognitoModes.contains(value)
+      ? _setting('incognitoBrowse', value)
+      : Future.value();
   Future<void> setFollowSystemColor(bool value) =>
       _setting('followSystemColor', value);
   Future<void> setThemeColor(ThemeColor value) =>
@@ -754,7 +814,6 @@ class LocalStore extends ChangeNotifier {
   Future<void> setHistoryTab(bool value) => _setting('historyTab', value);
   Future<void> setExploreBanner(bool value) => _setting('exploreBanner', value);
   Future<void> setPureBlack(bool value) => _setting('pureBlack', value);
-  Future<void> setSlidePages(bool value) => _setting('slidePages', value);
   Future<void> setBlurCoversButton(bool value) =>
       _setting('blurCoversButton', value);
   Future<void> setBlurCoversLaunch(String value) =>
@@ -1178,7 +1237,6 @@ class LocalStore extends ChangeNotifier {
       'followSystemColor': followSystemColor,
       'themeColor': themeColor.name,
       'pureBlack': pureBlack,
-      'slidePages': slidePages,
       'exploreBanner': exploreBanner,
       'blurCoversButton': blurCoversButton,
       'blurCoversLaunch': blurCoversLaunch,

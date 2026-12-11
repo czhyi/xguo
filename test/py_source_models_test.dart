@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:duanju_app/py_source/py_source_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -52,6 +54,28 @@ class Spider:
         pyNameFromScript('meta = {"name": "字典名", "id": "x"}\nclass Spider:\n    pass\n'),
         '字典名',
       );
+      // 单引号、大写键、跨行字典都得吃得下。
+      expect(pyNameFromScript("meta = {'name': '单引号字典'}\n"), '单引号字典');
+      expect(pyNameFromScript('META = {"NAME": "大写键"}\n'), '大写键');
+      expect(
+        pyNameFromScript('meta = {\n    "id": "x",\n    "name": "多行字典",\n}\n'),
+        '多行字典',
+      );
+    });
+
+    test('meta 里取不到有效名字时退回文件名', () {
+      // 内嵌转义引号会在第一个引号处截断，剩下的尾巴以反斜杠结尾，不能当名字。
+      expect(pyNameFromScript('meta = {"name": "带转义\\"引号"}\n'), '');
+      expect(pyNameFromScript('meta = {"id": "x"}\n'), '');
+      // 方法优先于 meta，裸 name 优先于 meta。
+      expect(
+        pyNameFromScript(
+          'class Spider:\n    def getName(self):\n        return "方法优先"\n'
+          'meta = {"name": "字典名"}\n',
+        ),
+        '方法优先',
+      );
+      expect(pyNameFromScript('name = "裸名字"\nmeta = {"name": "字典名"}\n'), '裸名字');
     });
 
     test('不会误取别的方法的 return', () {
@@ -112,6 +136,35 @@ class Spider:
     test('不给脚本时保持原行为', () {
       final result = pyMetaFromFileName('demo.py');
       expect(result.meta!.name, 'demo');
+    });
+  });
+
+  group('内置网盘源', () {
+    test('随包的 wangpan.py 能解析出显示名与稳定标识', () {
+      final script = File('assets/py/wangpan.py').readAsStringSync();
+      // 必须是合法的 TVBox py 蜘蛛，否则沙箱加载会直接失败。
+      expect(script.contains('class Spider'), isTrue);
+      final result = pyMetaFromFileName('wangpan.py', script: script);
+      expect(result.meta, isNotNull);
+      // 显示名来自脚本自己的 getName()，不是文件名。
+      expect(result.meta!.name, '网盘');
+      // 标识来自文件名，脚本改名也不会让已有开关/记录失联。
+      expect(result.meta!.id, 'wangpan');
+      expect(result.meta!.sourceId, 'py:wangpan');
+    });
+
+    test('内置源已登记进 pubspec 的 assets', () {
+      final pubspec = File('pubspec.yaml').readAsStringSync();
+      // 漏登记的话 `rootBundle.loadString` 运行时会抛异常，内置源等于没打进去。
+      expect(pubspec.contains('assets/py/wangpan.py'), isTrue);
+    });
+
+    test('脚本的 getName 在聚合模式下返回「网盘」', () {
+      final script = File('assets/py/wangpan.py').readAsStringSync();
+      // 播种后沙箱按 `getName()` 取名；这条守住「聚合模式」那个分支没被改坏。
+      expect(script.contains('return "网盘"'), isTrue);
+      // 免登专站模式会拼成「UC+夸克免登」这类名字，分隔符不能丢。
+      expect(script.contains('"+".join(sorted(self.mode_pans))'), isTrue);
     });
   });
 }

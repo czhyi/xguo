@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +27,8 @@ type Config struct {
 
 type Downloader struct {
 	rankings          rankingCache
+	// incognito 存当前无痕模式（off / adult / all），见 app_incognito.go。
+	incognito         atomic.Value
 	cfg               Config
 	client            *http.Client
 	reserveMu         sync.Mutex
@@ -40,7 +43,13 @@ type Downloader struct {
 	proxyRouter       *proxyRouter
 	directOnce        sync.Once
 	direct            *http.Client
-	diagnostics       *diagnosticLog
+	// 媒体请求的 TLS 兜底通道：系统证书库缺根、或设备时钟跑偏时用它重试。
+	// mediaFallbackHosts 记住哪些 host 已经证明严格通道走不通，后续分片直接走兜底。
+	mediaFallbackOnce    sync.Once
+	mediaFallback        *http.Transport
+	mediaFallbackHostsMu sync.Mutex
+	mediaFallbackHosts   map[string]bool
+	diagnostics          *diagnosticLog
 	// 红果 App 接口客户端（短剧用）。惰性创建，见 provider_hongguo_app.go。
 	hongguoOnce sync.Once
 	hongguo     *hongguoAppClient
@@ -86,6 +95,8 @@ type nativeInput struct {
 	Cache           string                  `json:"cache"`
 	Downloads       string                  `json:"downloads"`
 	Source          string                  `json:"source"`
+	Incognito       string                  `json:"incognito"`
+	Clear           bool                    `json:"clear"`
 	Page            int                     `json:"page"`
 	Query           string                  `json:"query"`
 	Category        string                  `json:"category"`
@@ -206,6 +217,8 @@ type nativeEngine struct {
 	// 避免每次换播放器又调一遍插件 play（签名地址会被反复签发）。
 	resolveMu sync.Mutex
 	resolves  map[string]*nativeResolveEntry
+	// incognitoSources 记录无痕期间访问过的站源，退出无痕时据此清内存缓存。
+	incognitoSources map[string]bool
 }
 
 var nativeState struct {
@@ -310,7 +323,12 @@ func newNativeEngine(directory, cache, downloads string) (*nativeEngine, error) 
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	transport.MaxIdleConnsPerHost = 8
 	transport.ResponseHeaderTimeout = 20 * time.Second
-	transport.Proxy = router.proxy
+	// 动态域名请求会挂「仅公网」守卫：解析出的每个 IP 都要过公网校验，
+	// 代理只放行代理自身地址。挂在这一层，CDN 与直连通道都受影响。
+	if transport.DialContext != nil {
+		transport.DialContext = dialPublicSafeContext(transport.DialContext)
+	}
+	transport.Proxy = wrapPublicSafeProxy(router.proxy)
 	cdn := newCDNTransport(transport, newDNSResolver(transport))
 	d.client = &http.Client{Transport: newHuangguoBrowserTransport(cdn, d), Timeout: 45 * time.Second,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
@@ -473,6 +491,10 @@ func nativeDispatch(input nativeInput) (any, error) {
 		return engine.exportModules(input.IDs)
 	case "sourceDevices":
 		return engine.sourceDevices(ctx, nativeActionSource(input), input.Command == "register")
+	case "setIncognito":
+		// 无痕浏览开关：切换后清掉内存痕迹，退出时回退到开启前的站源（#311）。
+		engine.syncIncognito(input.Incognito, input.Clear)
+		return map[string]any{"incognito": engine.downloader.incognitoMode()}, nil
 	case "soraniAccount", "sourceAccount":
 		return engine.sourceAccount(ctx, nativeActionSource(input), input.Command, input.Account)
 	case "idjAccountInfo":
@@ -552,11 +574,11 @@ func nativeDispatch(input nativeInput) (any, error) {
 	case "removeCustomSource":
 		return true, engine.removeCustomMaccmsSource(input.Source)
 	case "exportCustomSources":
-		content, err := engine.exportCustomMaccmsSources()
+		content, filename, err := engine.exportCustomMaccmsSources(input.IDs)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"content": content, "filename": customSourceExportFilename()}, nil
+		return map[string]any{"content": content, "filename": filename}, nil
 	case "importCustomSources":
 		if strings.TrimSpace(input.Content) == "" {
 			return nil, errors.New("导入内容为空")
@@ -731,6 +753,12 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 	cacheKey := nativeCatalogKey(source, category)
 	if err := ctx.Err(); err != nil {
 		return nativeCatalogResult{}, err
+	}
+	// 无痕模式下把站源记进名单，退出无痕时据此清内存缓存（#311）。
+	if engine.downloader.isIncognito(source) {
+		engine.mu.Lock()
+		engine.markIncognitoSourceLocked(source)
+		engine.mu.Unlock()
 	}
 	page := max(1, input.Page)
 	query := strings.TrimSpace(input.Query)

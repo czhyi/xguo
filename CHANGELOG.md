@@ -1,5 +1,224 @@
 # 更新日志
 
+## 2.1.38+166
+
+内置「网盘」py 源（22 站聚合 + 5 个免登直链引擎），装上就默认可见。
+
+**PY 沙箱**
+
+- **新增随包内置 py 源通路**（`py_source_service.dart` + `pubspec.yaml` + `assets/py/wangpan.py`）：以前 py 沙箱只有「从订阅 / 网址导入」一条路，内置脚本没法直接带进包。现在 `initialize()` 先把 `assets/py/wangpan.py` 播种到应用支持目录的 `py_sources/`，再由原有的 `_scan()` 自然收录，最后经 `PySourceGateway.refreshSources()` 注册成 `py:wangpan`。
+  - **只播种一次**：版本号记在 SharedPreferences，播过就不再动——用户删掉内置源是明确意图，不能每次启动又给装回来。内置脚本内容有更新时把 `bundledVersion` 加一，老版本号对不上会覆盖重播。
+  - **失败不挡启动**：资源缺失或缺少 `class Spider` 只写日记并跳过写盘，沙箱照常起来，用户仍可手动导入。
+- **默认可见**：注册时 `available: true` 且不带 adult 标记，`LocalStore.sourceEnabled` 默认就是开启，不用手动拨开关；用户关掉后按开关记录保持关闭。
+
+**网盘源本身**（`assets/py/wangpan.py`，4375 行）
+
+- 22 个聚合站（玩偶 / 木偶 / 多多 / 欧歌 / 二小 / 虎斑 / 快映 / 花卷 / 卡卡 / 即刻 / 指南 / 双星 / 爱盼 / 觅盘 / 趣盘 / 盘搜 / 大盘搜 / 皮搜 / 小云搜 / 花园 / dmhy / BBS），搜索一次搜全部，结果角标带站名。
+- 五个免登直链引擎：UC（`pr=UCBrowser&fr=wechat`）、夸克（`pr=pc&fr=wechat`）、小飞机（302 直链）、蓝奏云（过 `acw_sc__v2` 挑战）、移动云盘（HLS m3u8，播放时现取）。
+- 夸克游客直链单连接限速，脚本内置本地并发流代理（96 线程、64KiB 块、48MiB 有界预读、慢块补拉），对播放器暴露标准 Range/206。
+- 依赖 `requests`，已在内置 CPython 的依赖清单里（`scripts/build_windows.py` / `prepare_ios_python.py`），无需额外打包。
+
+**测试**
+
+- 新增内置源测试：元信息解析（显示名取脚本 `getName()`、标识取文件名保持稳定）、`pubspec.yaml` assets 登记、`getName` 两个分支。
+- 新增默认可见测试：装上即 `sourceEnabled` / `allowsSource` / `sources` 三处均为真；手动关掉后保持关闭不被重新装回。
+- Dart 静态分析 0 error / 0 warning。
+
+**弹幕与播放器（开发快照，待实机验证）**
+
+- 弹幕字号基准下调（竖屏 15 / 横屏 18），字号上限由 2.0 收到 1.6；行高改为「实际字高 + 描边/阴影留白」计算，同轨最小间隔随字号放大，并限制系统字体缩放对弹幕的放大，大字号不再和下一行压在一起。
+- 切集时不再先 `stop()` 卸载视频轨，改为暂停后直接 `open()`，ExoPlayer 内核切集不再黑屏/卡帧约 1 秒；只有解析不到地址时才停止播放器。
+
+## 2.1.37+165
+
+Android ExoPlayer 的零拷贝输出与动态进度采样落地。零拷贝路径移植时就已正确（硬解走原生 SurfaceView 直通、软解才走 ImageReader，不会误走自定义 ImageReader 表面），这次补齐的是动态进度采样。**Kotlin 改动本机无 Android SDK，无法编译验证，需实机跑 `flutter build apk`。**
+
+**Android ExoPlayer**
+
+- **动态进度采样**（`ExoPlayerBridge.kt` + `android_exo_player.dart` + `player_video.dart`）：以前进度轮询固定 500ms，且 `setProgressInterval` 在 Dart 侧定义了却从未被调用，永远按默认频率唤醒。现在：
+  - **按 UI 场景分档**：播放页可见 → 500ms（进度条、弹幕都靠它）；离开播放页（底部迷你条 / 后台）→ 2s，只够保存进度和画细进度条；传 `Duration.zero` 可完全关闭。由 `_ExoVideo` 在 `initState` / `dispose` 时驱动。
+  - **引擎侧缓冲自动降频**：缓冲阶段位置不会动，按 500ms 醒来就是空跑；引擎在 `STATE_BUFFERING` 时自动把间隔拉长到至少 1s，省掉一半空转，进度条本来就该停着。
+  - **就绪后重试**：`setProgressInterval` 在引擎 `create` 还在路上时先记下间隔，下一帧再补发一次，避免播放页挂载时引擎未就绪导致设置丢失。
+  - `emitProgress` 已有值去重（位置/缓冲/时长都没变就不发），结合降频后，后台播放的唤醒次数显著下降。
+
+- **零拷贝纹理输出**：核对确认移植的实现已达标——硬解且 API 30+ 走原生 `SurfaceView`（`setVideoSurface` 直通，零拷贝、支持帧率匹配）；非 30 硬解走 `TextureRegistry.SurfaceProducer`（SurfaceTexture，同样零拷贝）；只有软解才走 `ImageReader`（需要帧交付拷贝）。`useImageReader` 带 `software &&` 门槛，硬解不会误走 ImageReader 表面（#292）。
+
+**修复**
+
+- **去广告代理污染单测**（`playback_stream_proxy.dart`）：代理会真的 `bind` 一个本机端口，`testWidgets` 的 FakeAsync 把 `HttpServer` 内部的 idleTimeout 定时器当成「泄漏的 Timer」，`player_swipe_levels_test` 直接挂；`playback_session_test` 则因为地址被改写成 `127.0.0.1:port/hls/...` 而对不上断言。新增 `PlaybackStreamProxy.disabled` 测试开关（`@visibleForTesting`），播放流程类单测显式关掉，代理自身的行为仍由 `stream_proxy_byterange_test` 覆盖。
+- **播放器报错换线的用例前提变了**（`playback_session_test.dart`）：`playbackEngine` 默认是 `compat`，报错时先「用同一地址重开」自愈，本来就不换线。该用例改成显式切到 `native` 管线再断言换线，而不是改断言迁就。
+- **py 源 `meta` 字典取不到显示名**（`py_source_models.dart`）：`meta = {"name": "…", "id": "…"}` 这种新式写法（CatVod 规范）以前解析不出来，导入后显示的是文件名。`pyNameFromScript` 补上 meta 字典分支，键名大小写都吃。
+
+**测试**
+
+- Dart 侧静态分析 0 error / 0 warning；全量 66 个测试文件回归，56 个文件 388 项全部通过。
+- 8 个 widget 测试文件因本机 Flutter SDK 的 `ink_sparkle.frag` shader 编译失败（`impellerc`：`Included file not found: flutter/runtime_effect.glsl`）无法运行，属 SDK 环境问题，与本轮改动无关（这 8 个在改动前同样跑不起来）。
+- Kotlin 改动无本地编译环境，仅做括号配平与逻辑核对。
+
+## 2.1.36+164
+
+启动与重建再优化一批：媒体引擎惰性初始化、启动链并行、应用配置走窄通道（状态重建隔离）。**这几项都能在本机静态分析 + 单测验证，不需要实机。**
+
+**启动性能**
+
+- **媒体引擎（libmpv）改成惰性初始化**：以前 `main()` 一上来就 `MediaKit.ensureInitialized()`，它会同步加载几十 MB 的原生库，Windows 上直接把首帧拖后几百毫秒。现在改成首帧渲染完再预热（`lib/media_engine.dart`），真正创建播放器前由 `PlaybackHandle` 兜底拉起。老电视盒子加载失败也不再卡在 `runApp` 之前，起播时才显示原因。
+- **启动链并行**：原来 `_initialize()` 是一条串行链——偏好 → 设备探测 → 内核 → Spider 桥 → support 目录 → LocalStore → JS 沙箱 → PY 沙箱，每步都等上一步。现在这五件事（内核初始化、偏好读取、support 目录、设备探测、两个沙箱）同时启动，只保留真实依赖的先后：Spider 桥等内核、LocalStore 等偏好 + 目录。启动耗时从「求和」变成「取最大」。
+- 两个沙箱也改成互不依赖并行挂载。
+
+**状态重建隔离**
+
+- **应用配置改走窄通道**（`LocalStore.appConfig`）：以前 `app.dart` 顶层监听整个 store，任何一次 `_notify()`——保存进度（每 5 秒一次）、追剧更新、下载状态——都会重建 `MaterialApp` + `AppScope` + 外壳整棵树。现在拆成两条通道：`appConfig` 只在「外观 / 身份 / 站源」这类配置签名变化时才发，顶层只监听它；页面照旧监听整个 store，行为不变。
+- 签名用字符串拼接而不是 record：`SourceSite.values` 每次 `arrange()` 都会重建列表实例，放进 record 会按引用比较、永远判成「变了」，等于没隔离。
+- 加载完成时记一次签名基线，避免第一处 `_notify()` 因为 key 为空而误判「配置变了」。
+
+**测试**
+
+- 新增 5 项配置窄通道测试：主题 / 显示模式变化会触发、保存进度与追剧更新不触发、相同配置重复设置不重复触发。
+
+## 2.1.35+163
+
+性能与播放体验一批：单层预烘焙弹幕引擎、Go CENC 流式解密、切网/切后台恢复、详情页封面去掉飞入飞出、播放默认原比例、加载态不再露上一帧（#292、#336）。**iOS 画中画、Windows 切集闪退、ExoPlayer 零拷贝仍需对应平台实机验证。**
+
+**性能**
+
+- **弹幕改成单层预烘焙渲染引擎**（`lib/ui/player/danmaku_overlay.dart`）：原来是每条弹幕一个 `Positioned` + `RepaintBoundary` + `RenderProxyBox` + 两个 `Text`（描边一层、填充一层），N 条弹幕就是 N 套布局与合成开销，密集弹幕时掉帧明显。现在是**一个** `RenderBox`：每条弹幕第一次进可视窗口时用 `PictureRecorder` 烘焙成 `ui.Image`，之后每帧只 `drawImage`。滚出窗口的位图立刻 `dispose`，内存随并发弹幕数增长而不是总弹幕数。
+- **Go 核心 CENC 流式解密**（`native/core/media_cenc.go`）：①`cipher.NewCTR` 每次调用都分配上下文，流式播放每 64KB 就要解一次，用 `sync.Pool` 复用 counter/密钥流缓冲；②小数据块（<128 字节）改成手工按块 XOR，不再建 XOF 对象；③新增 `applyAt(offset, data, cursor)`，顺序读时从上次的 sample 往后走，省掉每块的二分查找。计数器进位改用 `bits.Add64`，2^64 处不会回绕错位。流式调用点（`app_stream_cenc.go`）已切到游标版本。
+
+**修复**
+
+- **切网 / 切后台后播放一直转圈**（#336）：`_loader.load()` 在切换网络后可能永久挂起，`_loading` 卡在 true。①解析播放地址加了 25 秒超时，超时抛 `AppFailure` 走常规恢复；②记录 `_loadingSince`，回到前台时如果还在加载且已超过 8 秒，自动重新解析一次当前集。
+- **点击播放时画面卡在上一帧**：换集时播放器实例是复用的（队列推进、standby 交换都不换 `Player`），纹理里还留着旧画面。现在 `PlayerVideo` 在 `session.loading` 时直接给黑底，不再渲染旧帧，遮罩淡入期间也不会露出上一集最后一帧。
+- **详情页封面飞入 / 飞出动画已移除**：`DramaCover` 在详情页不再带 `heroScope`，打开时不做 Hero 过渡、返回时不飞回去。首屏少一个跨页动画，返回也不用等封面缩回。电视版详情页同步处理。
+
+**播放比例**
+
+- **默认按原视频比例显示，不再拉伸**：Android ExoPlayer 内核的 `_ExoVideo` 之前完全没用 `fit` 参数，纹理/PlatformView 直接铺满容器 —— 那就是拉伸，人物会被拉扁。现在和 mpv 路径共用同一套算法：按 `VideoFit.size()` 算出等比尺寸，再 `OverflowBox` 居中裁剪。默认 `VideoFit.auto` 即原比例，SurfaceView 与纹理两条路径都生效。
+
+**测试**
+
+- 新增 8 项弹幕排布测试：分轨、去重、空白丢弃、超长截断、非法宽度、轨道满丢弃、飞行宽度。
+
+## 2.1.34+162
+
+修复 Android 播放官方免费短剧时 ExoPlayer 报 `Invalid NAL length` 后反复回退 mpv，以及播放页加载圈的残影。**开发快照，需 Android 实机复测。**
+
+- **加密片源直接走 mpv**：官方免费短剧会给部分片源下发内容密钥（CENC / `spade`），ExoPlayer 没有挂 DRM 会话，把密文当 NAL 解析就会报 `ERROR_CODE_PARSING_CONTAINER_MALFORMED: Invalid NAL length`。现在播放计划带 `decryptionKey` 时在打开前就换成 mpv，不再先报错再回退。
+- **回退只尝试一次**：回退判据加上「当前确实是 ExoPlayer」；换到 mpv 后 mpv 的报错不会再被记成「ExoPlayer 失败」，切集也不会把已回退的会话重新交给 ExoPlayer。
+- **加密片源不预入队**：下一集带密钥时不交给 ExoPlayer 队列预入，切集走常规流程交给 mpv。
+- **加载圈残影**：播放页原来同时挂着「加载遮罩的转圈」和「卡顿时的转圈」，加载遮罩淡入/淡出时两个转圈叠在一起，看着像残影。现在竖屏、横屏、电视、桌面播放页都只保留一个转圈：加载时用加载遮罩，出图后卡顿才换成单个转圈，两者不再交叉淡入淡出。加载遮罩的模糊封面和转圈也各自加了 `RepaintBoundary`。
+
+## 2.1.33+161
+
+从 guoappxpx 移植站源模块接口第 2 版与动态域名机制，并给全版本模块请求补上逐跳重定向白名单校验与公网直连防 SSRF。**这次只改了 Go 核心与 Flutter 界面；`moduleAPIVersion` 从 1 提到 2，接口版本 1 的老模块照常安装运行。**
+
+**Go 核心（`native/core`）**
+
+- **模块接口第 2 版**：`moduleAPIVersion` 升到 2，同时保留 `moduleMinAPIVersion = 1`。清单接口版本在 1~2 之间都接受（报错文案变成「支持 1~2」），商店索引 `usable()` 也按区间校验，版本 3 的清单与索引条目仍然拒绝。
+- **新增动态域名（`dynamicHosts`）**：清单可声明两档策略——`discovered` 只允许从清单写明的导航页里发现域名（导航页发现背书），`script` 由模块运行时自行注册。新增 `module_dynamic_hosts.go`：域名归一化与公共后缀收窄（`www.` 前缀、`*.pages.dev` 这类共享后缀按租户收窄）、`setDynamicHosts` / `dynamicHosts` / `discoveredHosts` 三个宿主接口、按清单指纹持久化到 `modules/.dynamic-hosts/`、清单策略变化后旧记录自动失效。接口版本 1 的模块看不到这三个成员。
+- **动态域名接入各条链路**：站源解析（`ProviderSourceForURL` → `MatchesHost`）、指纹通道 `browser.source()`、媒体鉴权 `AuthorizesMedia`（动态域名按 `allowsURL` 的严格规则判协议/端口/认证信息）。一个域名只能有一个主人：`staticOwnerForHost` 拦住动态注册抢静态站源已声明的域名。
+- **全版本逐跳重定向白名单校验**：`host.fetch` 跟随跳转时每一跳都重新过清单白名单，跨域自动砍掉 `Authorization` / `Cookie` 等敏感头；接口版本 1 的老模块同样受约束。`host.fetchText` 走目录请求通道时也挂同一套校验。新增 `noRedirect`（只取 302 与 `Location`，仅接口版本 2 可用）与 `resolveRedirects` 的发现记录。
+- **公网直连防 SSRF**：带 `onlyPublic` 语义的请求在拨号层逐个校验解析出的 IP（`dialPublicSafeContext`），代理只放行代理自身地址（`wrapPublicSafeProxy`）；DNS 回解析到内网、`localhost`、保留后缀都直接失败。这套守卫覆盖直连 client、CDN 钉住通道、指纹通道与本机服务版共享 transport，指纹通道的 tls-client 拨号栈也单独挂了一份。
+- **模块安装 / 详情带出动态域名权限**：`prepareModule` 与 `modules()` 返回 `api` 与 `dynamicHosts`（含 `active` 当前生效域名）；卸载时清掉持久化记录；`.dynamic-hosts` 目录不会被模块扫描器当成模块。
+
+**App（Flutter）**
+
+- `SourceModule` 新增 `api` 与 `dynamicHosts`，新增 `DynamicHostPolicy` 解析；`describeDynamicHostPolicy` / `isDynamicHostWarning` 统一生成安装页与详情页文案。
+- 安装确认与模块详情新增「动态域名」一栏；详情页多了「当前动态域名」（列出已注册 / 已发现且正在生效的域名）。脚本自注册、允许明文 HTTP、带账号能力的模块标红提示。
+
+**测试**
+
+- Go 新增 `module_dynamic_hosts_test.go`：清单校验与接口版本门控、域名归一化与子域收窄、导航页发现端到端、脚本模式持久化与重启恢复、策略变更失效、全版本逐跳白名单、公网守卫拦私网 / 放行代理、索引接受 1~2 拒绝未来版本。
+- Flutter 新增 `DynamicHostPolicy` 解析与文案测试。
+
+## 2.1.32+160
+
+修复 Android ExoPlayer 内核在字节范围清单（`#EXT-X-BYTERANGE`）上必然失败的问题：诊断里会看到 `ERROR_CODE_PARSING_CONTAINER_MALFORMED: Invalid NAL length`，然后自动回退 mpv。**去广告功能保留**，没有为了修这个把过滤关掉。
+
+**Go 核心 / Flutter**
+
+- **字节范围清单先展开再过滤**：这类清单里多个分片共用同一个文件，靠 `#EXT-X-BYTERANGE:<len>[@<offset>]` 的偏移切分。原来的去广告会删掉其中几片、重写时又把 URI 换成代理地址，偏移立刻跟内容对不上，播放器读出的就是「半个 NAL 单元」——ExoPlayer 直接判容器损坏。现在先把每片展开成独立地址（`video.ts#br=75232@0`），代理按 `Range: bytes=0-75231` 取原文件对应字节，去广告再按普通清单照常跑。两个功能都在。
+- **省略偏移按规范续算**：`#EXT-X-BYTERANGE:2000`（不带 `@offset`）接在上一个分片末尾；换了文件则重置为 0。原来不处理这种情况，遇到就是错位。
+- 分片指纹只看 host + 目录，不看片段，所以展开后去广告的判定依据不变，不会因为加了 `#br=` 就把正片误判成广告。
+- 新增 10 项测试：字节范围识别（含大小写、注释误判）、展开（显式偏移 / 省略偏移 / 换文件重置）、`Range` 解析（含非法输入）。
+
+## 2.1.31+159
+
+从 guoappxpx 移植 10 项功能：Android 新增 ExoPlayer 播放内核并设为默认、退出播放页后继续播放、无痕浏览、DoH 兜底补 IP 端点、封面单字节 XOR 解密、追剧多季聚合、下载队列名额修正、站源模块批量重定向解析、本地切集复用队列（#144、#240、#244、#303、#311、#319、#323、#325、#329、#331）。**Android 端 Kotlin 未在本机编译验证，需实机跑一次 `flutter build apk`。**
+
+**App（Flutter）**
+
+- **Android 新增 ExoPlayer 播放内核，设为默认**：设置 › 播放 新增「播放内核」（ExoPlayer / mpv），默认 ExoPlayer。内核自带单实例队列无感连播与加密视频实时解密；遇到它处理不了的容器或编码（老式 FLV、异常时间戳的 HLS）自动回退 mpv 并从当前位置续播，用户不用手动切。回退只在报错时触发一次，不会来回横跳。
+- **移除无效的 mpv「硬解（修正偏蓝）」**：该选项在多数设备上并不生效还容易黑屏，已从解码方式里删掉，连带清掉色度交换着色器。老配置里存过这个值会安全回落到「默认」，不会崩。
+- **隐藏 Windows 端无效的「后台播放」开关**：Windows 没有可用的系统媒体会话回传通道，开关打开也没有实际效果。改为由 `MediaControls.backgroundToggleSupported` 统一门控，设置页与播放器面板都按它决定显不显示。
+- **设置 › 播放新增「退出播放页后继续播放」**（非电视端）：播放中返回主界面时保持音频播放，底部出现迷你控制条——播放/暂停、下一集、关闭、点整条回到播放页，顶部带 2px 进度条。点控制条回播放页时接管的是同一个会话（`PlaybackHandle.forSession`），播放位置与线路都保留，不重新加载。停靠期间弹幕、预加载、健康轮询自动停，只留音频；锁屏、切到电视形态、切换用户资料时自动收掉。iOS / macOS / Linux 属开发快照，需对应平台实机验证。
+- **本地已下载剧集切集复用预加载与队列**：以前 `_syncPreload` 里只要 `plan.local == true` 就直接清空预加载，本地剧集永远不预开下一集，每集切集都要重新打开文件、出现加载圈。现在本地与在线走同一条预开路径；ExoPlayer 内核下改用内核队列 `setNextItem` 预入队，切集时 `advanceNextItem` 直接推进，不重新 open。内核队列空时自动回退常规切集。
+- **设置 › 用户 新增「无痕浏览」**（关闭 / 仅限制级 / 全部）：命中的站源不写观看记录、搜索记录、日记与本地缓存，退出或关闭后自动回退到开启前的站源。模式在启动时同步给内核，避免重启后短暂按普通模式落盘。
+- **追剧页支持多季聚合**：系列剧封面右下角显示「在看第 N 季 / 共 M 季」，单季剧不显示。在看季按「最小未读季号 − 1」推算，全部看完停在最后一季不越界。编辑模式新增「清除未读」批量按钮，`markRead()` 也会一并清掉后续季未读。
+
+**Go 核心（`native/core`）**
+
+- **DoH 兜底补 IP 形式端点**（#331）：端点表从 2 个扩到 4 个，新增 `https://223.5.5.5/resolve` 与 `https://8.8.8.8/resolve`，并把 DoH 查询的 `ResponseHeaderTimeout` 设为 4s。系统 DNS 本身坏掉时（NODATA、超时、被劫持），连 `dns.alidns.com` 都解析不出来，只有 IP 形式那条能绕开系统解析器，否则兜底等于没有。红果设备注册走的就是这条链路。
+- **封面解密支持首字节为密钥的单字节 XOR**（#325）：有些站源用第一个字节当密钥、剩下整段按位异或来加密封面，固定密钥那套解不出来。新增 `nativeDecodeSingleByteXORCover`，先用前 256 字节试解认出图片头再整段解，避免每个请求全量算一遍；优先级排在固定密钥 XOR 之后，不会抢走已有能解的格式。
+- **下载队列名额不再把已完成任务算进去**（#303）：`unarchivedCountLocked` 以前把 `completed` 也算进名额，导致没有任何正在下载的任务时仍然提示「下载记录已满」。现在跳过 `completed` 与 `archived`。索引体积上限从 32MB 放宽到 96MB，旧索引仍能正常读取。
+- **站源模块宿主新增批量重定向解析接口**：`host.resolveRedirects([...])`，HEAD 逐跳跟随最多 5 跳，跨域直接返回目标、同域继续跟，8 并发，上限 512 条。单个地址解析失败时保留原地址不抛错，模块自己判断要不要用。`Downloader.ResolveRedirect` 同步暴露在 `Host` 接口上。
+- **`host.fetch` 响应补充最终地址字段**：`HTTPResponse.URL` → `jsFetchResponse.url`，模块现在能拿 `response.url` 当相对路径基准。站源常有 302 到别的域名再返回内容，用请求地址拼相对路径会错。
+- **无痕浏览落盘过滤**：`writeCatalogDiskLocked` 与 `writeProviderStatesLocked` 会跳过无痕站源，目录、分类、推荐、站源状态都不落盘；退出无痕时 `clearIncognitoMemory` 清掉内存缓存与封面内存目录。新增 `setIncognito` action。
+- 顺手修了一个既有崩溃：`Fetch` 在 `client == nil` 时（测试或极早期调用）`*base` 会空指针，现在退回直连 client。
+
+**Android 原生**
+
+- 新增 `ExoPlayerBridge.kt`（1137 行）与 `ExoSurfaceViewFactory.kt`：方法通道 `duanju/exoplayer` 共 15 个命令，三种 Surface 宿主（SurfaceView 直通 / SurfaceProducer / ImageReader）、首帧看门狗、不支持编码上报、低内存 LoadControl、帧率匹配。`MainActivity` 负责创建桥接、注册 `duanju/exo_surface_view` 并随 `onDestroy` 释放。
+- `android/app/build.gradle.kts` 增加 media3 1.9.2 五件套（exoplayer / hls / dash / rtsp / smoothstreaming）。
+
+**测试**
+
+- Go 侧新增 5 组测试：DoH 端点表与端点失败续试、封面单字节 XOR（含固定密钥优先、非法输入原样返回）、下载名额（已完成/归档不计）、重定向解析（跨域/同域多跳/非法地址/最终地址字段）、无痕（模式校验、缓存清理、落盘过滤）。
+- Flutter 侧新增 4 个测试文件：后台播放控制器（dock / take / stop / 环境同步，用真实 `PlaybackSession`）、追剧季数徽章、ExoPlayer 内核偏好、本地切集队列（含端到端队列探测）。
+
+## 2.1.30+158
+
+修采集站模块（如「资源采集Thomas」）一进播放就「画面异常，正在重试当前地址」；同时补上本地服务版自定义源缺的三项管理能力：逐条「首页显示」开关、单条导出、搜索选源的「全不选」。（开发快照，需实机验证）
+
+**App / Go 核心（播放）**
+
+- **根因不在模块，在播放清单的 TLS**：真机日志是 `[Stream] upstream_error v15.qqqrst.com … error=tls`。站源接口（GTS 证书）一直正常，唯独播放 CDN（`*.qqqrst.com` / `*.tscjzy.com`，Certum 证书）握不上手：一种是安卓证书库里缺 `Certum Trusted Root CA` / `Certum Trusted Network CA`，另一种是设备时钟跑偏、叶子证书还没生效。本地流服务因此回 502，播放器 `Failed to open`，`compat` 恢复只会 reopen 同一个地址，于是死循环那句提示。
+- **媒体请求加证书兜底通道**（`native/core/network_media_tls.go`）：严格通道先照常走；只有证书类错误（`certificate signed by unknown authority` / `not yet valid` / `expired`）才换兜底通道重试一次。兜底通道自己校验——域名必须匹配、证书链必须挂到「系统根 + 内置 Certum 公共根」上，只有「时间」这一项允许夹到叶子证书有效期内再验一次，用来消化设备时钟跑偏；随便谁签的证书、域名对不上的证书一律拒绝。IP 地址没有 SNI 时退一步要求证书带 IP SAN。
+- **兜底成功的 host 会记住**：同一 CDN 的后续分片直接走兜底通道，不会每个分片都先失败一次 TLS 握手。
+- **日志能定位了**：`[Stream] upstream_error` 的 `error=tls` 后面多带 `cause=<x509 原文>`；首次触发兜底记一条 `network.media_tls_fallback`（含 host 与原因）。下次再出问题一眼看出是缺根证书还是时钟。
+- 新增单测：时钟跑偏接受、未知 CA 拒绝、域名不符拒绝、`doMediaRequestWithClient` 走通兜底并记住 host；另有 `DUANJU_NET_TESTS=1` 时打真实采集站 CDN 拉清单的联网用例。
+
+**本地服务版（网页端）**
+
+- **自定义源能单独开关显示了**：自定义源列表每行加了「显示 / 隐藏」开关，和模块页共用同一份 `source-visibility.json`（`POST /api/source-visibility`，id 是 `custom:` 前缀）。关闭只影响首页站源下拉框与选源面板，记录、缓存、播放都不动。
+- **自定义源能单条导出**：`GET /api/custom-sources/export` 现在接受 `?id=` / `?ids=`（逗号、空白、全角逗号都认），只导出指定的源；不带参数仍然导出全部。核心侧 `exportCustomMaccmsSources(ids)` 同步支持过滤，导出内容格式（`format` / `version` / `count` / `sites`）不变，导出的文件可以原样再导入。
+- **导出文件名带源名**：单条导出时文件名叫 `duanju-custom-source-<源名或标识>-<日期>.json`，一次导出多条还是 `duanju-custom-sources-<日期>.json`。下载头同时给 ASCII `filename` 和 RFC 5987 的 `filename*`，中文源名不会再变成乱码。
+- **搜索选源加了「全不选」**：面板里「全选」旁边多一个「全不选」，一键清掉所有勾选。`全选` 仍然等于跟随全部已开启的源（不写偏好）；一个都不勾算是明确选择，单独记在 `duanjuweb:pickedSourcesNone`，搜索会真的一个源都不查，并提示去勾选，而不是悄悄退化成「全搜」。
+- 单条导出按钮的下载、失败提示、文件名解析统一走 `customSourceExportRequest()` + `downloadTextFile()`，右上角「导出 JSON」也改成同一条路径，少一份重复代码。
+
+## 2.1.29+157
+
+修复导入 `hg.json`（HGhubX v1 源包）后分类条只剩「全部」的问题，并让本地服务版也能导入、运行这类源。（开发快照，需实机验证）
+
+**App（Flutter 沙箱）**
+
+- **分类条不再等运行时**：HGhubX 的分类本来就是 `manifest.catalog` 的静态声明，网关直接从这里取，QuickJS 装载慢 / 超时也不会把页签拖成只剩「全部」；装载失败时 `ExploreFeed` 还会自动补一次延迟重试。
+- **兼容旧版落盘的裸包**：早前版本 / 手工拷进 `js_sources` 的整个 `hg.json`（没有 `/*HGX-JSON-START*/` 标记）现在也能被识别成 HGhubX 源：分类照常出，装载时按包解析。普通脚本判定不变。
+- 新增单测：裸包读回、旧格式分类兜底、真实分类名经过分类条组装后 5 个页签（`最近上新 / 热门推荐 / AI 短剧 / AI 漫剧 / 原创`）。
+
+**本地服务版（网页端「JS 沙箱」）**
+
+- **能导入 hg.json 了**：以前 `.json` 一律当订阅配置，hg.json 会被拆成「一堆脚本地址」或直接报「不是可识别的订阅配置」。现在三种入口（选文件 / 填网址 / 订阅包内的条目）都先按 HGhubX 源包解析，转成与 App 完全一致的带标记 `.js` 落盘，文件名统一为 `<包 id>.js`。
+- **Worker 里就地跑 HGhubX**：`js-sandbox-worker.js` 认出包标记后，用 `importScripts('/web/hgx-prelude.js')` 装适配层、执行 `module.exports`、把能力表挂成 CatPaw `spider`。
+- **插件先改成 async/await 再执行（这一版才真的能跑）**：`host.fetch` 在沙箱里只能是 Promise，而 HGhubX 插件全是同步写法——`const resp = host.fetch({...}); resp.headers['x-hg-public-json']`。上一版直接把插件塞进 Worker，`resp` 是个 Promise，读 `resp.headers` 就是 `Cannot read properties of undefined (reading 'x-hg-public-json')`。现在 Worker 先用 `web/hgx-async-transform.js` 把会发请求的函数改成 `async`、在调用点补 `await`，再执行；改写不动的写法（例如把 `host.fetch` 塞进箭头函数）会给出可读原因，而不是那个诡异报错。
+- **改写器不复制逻辑**：`web/hgx-async-transform.js` 是 `lib/js_source/hgx_async_transform.dart` 的 ES5 移植，两份输出必须逐字一致。新增 `test/hgx_async_transform_js_parity_test.dart`：用 Windows 自带的 JScript 真跑网页那份，与 Dart 版比对改写结果、以及改写失败时的行号与符号；另外用真实的 `hg.json` 插件验过一次，两份输出 SHA-256 相同（35413 字符 / 5 个 async 函数 / 64 处 await）。
+- **分类条有静态兜底**：`/api/js/sources` 会给 HGhubX 源带上一份 `manifest.catalog` 分类（跳过图文频道），Worker 装载慢或报错时前端直接用它画页签，不会再只剩「全部」。
+- **适配层不复制逻辑**：`web/hgx-prelude.js` 与 `assets/sources/hgx_prelude.js` 字节一致，`scripts/build_web.py` 出包前统一复制，native/server 的 test 守住两份一致。
+- 新增 Go 单测：包解析（裸 JSON / 分享口令 / 拒绝普通脚本）、转换后 meta 与分类、安装落盘与扫描、适配层副本一致性、改写器随 exe embed 且保持 ES5。
+
+**内置在线仓库**
+
+- 爱短剧订阅地址改成 `https://xduo.bbroot.com/idj/duo.json`（原 `https://xduo.bbroot.com/idj/duanju.json`）。旧地址归入历史内置地址，只保存着全默认配置的老用户启动时会自动升到新地址，自己加过仓库的配置不动。
+
 ## 2.1.28+156
 
 修复 HGhub 订阅在 JS 沙箱里大面积跑不起来的问题（对着订阅里的 61 个插件逐个验证），并把同一套适配补到本地服务版。（开发快照，需实机验证）

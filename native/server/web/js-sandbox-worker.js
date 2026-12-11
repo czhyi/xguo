@@ -28,6 +28,109 @@ var HPP_NAMED_EXPORT = /(^|[\r\n])[ \t]*export\s+(?=(?:const|let|var|function|cl
 var HPP_PRELUDE_URL = '/web/hpp-prelude.js';
 var hppPreludeLoaded = false;
 
+// ---------------------------------------------------------------- HGhubX（hg.json）
+
+// 与 App 端 HgxSourcePackage 落盘格式一致：包本体在下面两个注释标记之间。
+// 适配层和 App 共用同一份 assets/sources/hgx_prelude.js（web 下是副本）。
+var HGX_JSON_START = '/*HGX-JSON-START*/';
+var HGX_JSON_END = '/*HGX-JSON-END*/';
+var HGX_PRELUDE_URL = '/web/hgx-prelude.js';
+var hgxPreludeLoaded = false;
+
+function looksLikeHgx(script) {
+  return script.indexOf(HGX_JSON_START) >= 0 && script.indexOf('var __hgxMeta') >= 0;
+}
+
+function hgxPackageOf(script) {
+  var start = script.indexOf(HGX_JSON_START);
+  var end = script.indexOf(HGX_JSON_END);
+  if (start < 0 || end <= start) return null;
+  try {
+    var pkg = JSON.parse(script.slice(start + HGX_JSON_START.length, end));
+    if (!pkg || typeof pkg !== 'object') return null;
+    if (!pkg.manifest || typeof pkg.manifest !== 'object') return null;
+    if (typeof pkg.code !== 'string' || !pkg.code.trim()) return null;
+    return pkg;
+  } catch (error) {
+    return null;
+  }
+}
+
+function ensureHgxPrelude() {
+  if (hgxPreludeLoaded) return;
+  importScripts(HGX_PRELUDE_URL);
+  if (typeof __hgxMount !== 'function' || typeof __hgxCreateHost !== 'function') {
+    throw new Error('HGhubX 适配层没有加载成功');
+  }
+  hgxPreludeLoaded = true;
+}
+
+/// 每次装载换一颗种子：插件拿它做握手随机数，避免多台设备拿到同一串。
+function hgxEntropy() {
+  try {
+    var bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    var text = '';
+    for (var i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+    return btoa(text).replace(/=+$/, '');
+  } catch (error) {
+    return String(Math.random()).slice(2) + String(Date.now());
+  }
+}
+
+var HGX_TRANSFORM_URL = '/web/hgx-async-transform.js';
+var hgxTransformLoaded = false;
+
+function ensureHgxTransform() {
+  if (hgxTransformLoaded) return;
+  importScripts(HGX_TRANSFORM_URL);
+  if (typeof __hgxApplyAsyncTransform !== 'function') {
+    throw new Error('HGhubX 异步改写器没有加载成功');
+  }
+  hgxTransformLoaded = true;
+}
+
+/// 插件是同步写法（`const resp = host.fetch(...); resp.headers[...]`），
+/// 而适配层的 `hostFetch` 是 async。不改写就直接跑，`resp` 是个 Promise，
+/// 插件的每一处 `resp.status` / `resp.headers` 都读到 undefined——报错是
+/// `Cannot read properties of undefined (reading 'x-hg-public-json')`。
+/// 这里用与 App 端 Dart 版逐条对应的改写器，把会发请求的函数改成 async
+/// 并在调用点补 await。改写结果按源码缓存，同一源反复装载不重复算。
+var hgxRewriteCache = { key: null, value: '' };
+
+function hgxRewrite(code) {
+  if (hgxRewriteCache.key === code) return hgxRewriteCache.value;
+  ensureHgxTransform();
+  var rewritten;
+  try {
+    rewritten = __hgxApplyAsyncTransform(code);
+  } catch (error) {
+    throw new Error('这个 HGhubX 源包无法转换：' + __hgxTransformErrorText(error));
+  }
+  hgxRewriteCache.key = code;
+  hgxRewriteCache.value = rewritten;
+  return rewritten;
+}
+
+/// HGhubX 是 CommonJS 插件：装好 host、改写后执行源码、把 module.exports
+/// 挂成 spider。`__hgxMount` 自己会把 async 方法的 Promise 兑现，同步也认。
+function adaptHgxScript(pkg) {
+  ensureHgxPrelude();
+  var manifestJson = JSON.stringify(pkg.manifest);
+  return [
+    'globalThis.__hgxEntropy = ' + JSON.stringify(hgxEntropy()) + ';',
+    'var __hgxBootHost = __hgxCreateHost(' + manifestJson + ');',
+    'var __hgxBootModule = { exports: {} };',
+    '(function (module, exports, host) {',
+    hgxRewrite(pkg.code),
+    '})(__hgxBootModule, __hgxBootModule.exports, __hgxBootHost);',
+    'var __hgxBootSource = (__hgxBootModule.exports && Object.keys(__hgxBootModule.exports).length)',
+    '  ? __hgxBootModule.exports',
+    '  : (globalThis.source || __hgxBootModule.exports);',
+    'globalThis.spider = __hgxMount(' + manifestJson + ', __hgxBootSource);',
+  ].join('\n');
+}
+
 function looksLikeHpp(script) {
   return HPP_DEFAULT_EXPORT_HEAD.test(script) || HPP_META_EXPORT.test(script);
 }
@@ -103,8 +206,16 @@ function boot(script, device) {
     }
     // 用 Function 包一层：脚本里的 const / var 留在函数作用域，
     // 不会和本文件自己的变量撞名，也能拿到闭包里的 spider。
-    // HPP 插件在求值前就地改写成 CatPaw spider，普通脚本原样进入。
-    var source = adaptScript(script);
+    // HGhubX 源包先还原成 CommonJS 插件并挂上 spider，HPP 插件就地改写成
+    // CatPaw spider，普通脚本原样进入。
+    var source;
+    if (looksLikeHgx(script)) {
+      var pkg = hgxPackageOf(script);
+      if (!pkg) throw new Error('这个 HGhubX 源包已损坏，请重新导入 hg.json');
+      source = adaptHgxScript(pkg);
+    } else {
+      source = adaptScript(script);
+    }
     var factory = new Function(
       source +
         '\n;return (typeof spider !== "undefined" && spider) || ' +

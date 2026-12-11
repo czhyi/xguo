@@ -212,6 +212,20 @@ var JsSandbox = (function () {
     return String(source || '').replace(/^js:/, '');
   }
 
+  /// 源是否声明了独立演员接口（meta.features 含 cast）。
+  function supportsCast(source) {
+    var id = scriptIdOf(source);
+    if (!id) return false;
+    if (state.scriptId === id && state.meta && Array.isArray(state.meta.features)) {
+      return state.meta.features.indexOf('cast') >= 0;
+    }
+    for (var i = 0; i < state.sources.length; i++) {
+      if (state.sources[i].id !== id) continue;
+      return (state.sources[i].features || []).indexOf('cast') >= 0;
+    }
+    return false;
+  }
+
   function ensureWorker(source) {
     var id = scriptIdOf(source);
     if (!id) return Promise.reject(new Error('不是脚本源'));
@@ -365,6 +379,23 @@ var JsSandbox = (function () {
     if (value.indexOf('//') === 0) return 'https:' + value;
     if (!/^https?:\/\//i.test(value)) return '';
     return value;
+  }
+
+  // 演员：源脚本 detail / person 返回的 cast，统一成 {id,name,avatar}，
+  // 与 App 端 _actorsOf 同口径。
+  function castRows(raw) {
+    var list = Array.isArray(raw) ? raw : [];
+    var out = [];
+    var seen = {};
+    list.forEach(function (row) {
+      if (!row || typeof row !== 'object') return;
+      var id = String(row.id || row.celebrity_id || '').trim();
+      var name = String(row.name || row.nickname || '').trim();
+      if (!id || !name || seen[id + ':' + name]) return;
+      seen[id + ':' + name] = true;
+      out.push({ id: id, name: name, avatar: cleanCover(row.avatar) });
+    });
+    return out;
   }
 
   function tagsOf(vod) {
@@ -588,6 +619,49 @@ var JsSandbox = (function () {
         return scriptDetail(source, payload.drama || {}).catch(function (error) {
           throw new Error(errorMessage(error));
         });
+      case 'cast': {
+        // 演员不挡选集：详情渲染完再单独来要一次。
+        var castDrama = payload.drama || {};
+        var castId = String(castDrama.sourceId || '').trim();
+        if (!castId && castDrama.id && String(castDrama.id).indexOf(':') !== -1) {
+          castId = String(castDrama.id).split(':').pop();
+        }
+        return scriptCast(source, castId).then(function (rows) {
+          return { items: rows };
+        });
+      }
+      case 'person': {
+        // 演员作品：透传脚本源的 person(id)，字段与 App 端对齐。
+        var actorId = String(payload.id || '').trim();
+        if (!actorId) return Promise.reject(new Error('缺少演员编号'));
+        return invoke(source, 'person', [actorId]).then(function (raw) {
+          var data = raw || {};
+          var people = castRows([data.person || {}]);
+          if (!people.length) throw new Error('演员信息无效');
+          var works = [];
+          var seenWorks = {};
+          (Array.isArray(data.works) ? data.works : []).forEach(function (row) {
+            var id = String(row.vod_id || row.id || '').trim();
+            var title = String(row.vod_name || row.title || '').trim();
+            if (!id || !title || seenWorks[id]) return;
+            seenWorks[id] = true;
+            works.push({
+              id: source + ':' + id,
+              source: source,
+              sourceId: id,
+              title: title,
+              cover: cleanCover(row.vod_pic || row.cover),
+              episodes: Number(row.episode_count || row.episodes || 0) || 0,
+            });
+          });
+          return {
+            person: people[0],
+            related: castRows(data.related || []),
+            works: works,
+            total: Number(data.total || 0) || works.length,
+          };
+        });
+      }
       case 'seasons': {
         var drama = payload.drama || {};
         var seasonId = String(drama.sourceId || '').trim();
@@ -651,11 +725,29 @@ var JsSandbox = (function () {
     });
   }
 
+  /// HGhubX 源包在 manifest 里静态声明的分类。装载慢 / 失败时用它兜底，
+  /// 分类条不会只剩「全部」。
+  function declaredCategories(source) {
+    var id = scriptIdOf(source);
+    for (var i = 0; i < state.sources.length; i++) {
+      var item = state.sources[i];
+      if (item.id !== id) continue;
+      return (Array.isArray(item.catalog) ? item.catalog : [])
+        .map(function (row) {
+          return { id: String(row.id || ''), name: String(row.name || '') };
+        })
+        .filter(function (row) {
+          return row.id && row.name;
+        });
+    }
+    return [];
+  }
+
   function scriptCategories(source) {
-    return invoke(source, 'home', [scriptIdOf(source) === 'hongguo']).then(function (home) {
-      var classes = (home && (home.class || home.classes)) || [];
-      return {
-        items: classes
+    return invoke(source, 'home', [scriptIdOf(source) === 'hongguo'])
+      .then(function (home) {
+        var classes = (home && (home.class || home.classes)) || [];
+        var items = classes
           .map(function (item) {
             return {
               id: String(item.type_id || ''),
@@ -664,9 +756,12 @@ var JsSandbox = (function () {
           })
           .filter(function (item) {
             return item.id && item.name;
-          }),
-      };
-    });
+          });
+        return { items: items.length ? items : declaredCategories(source) };
+      })
+      .catch(function () {
+        return { items: declaredCategories(source) };
+      });
   }
 
   /// 系列多季：脚本的 `seriesSeasons` 返回同一系列各季的完整 vod。
@@ -696,6 +791,19 @@ var JsSandbox = (function () {
           return a.number - b.number;
         });
         return seasons;
+      })
+      .catch(function () {
+        return [];
+      });
+  }
+
+  /// 详情页演员单独补：脚本的 `cast(id)` 只取演员，不挡选集。
+  function scriptCast(source, sourceId) {
+    if (!sourceId) return Promise.resolve([]);
+    return invoke(source, 'cast', [sourceId])
+      .then(function (result) {
+        var rows = (result && result.cast) || (result && result.list) || [];
+        return castRows(rows);
       })
       .catch(function () {
         return [];
@@ -741,6 +849,7 @@ var JsSandbox = (function () {
         episodes: episodes.length,
         vip: false,
         tags: tagsOf(vod).length ? tagsOf(vod) : drama.tags || [],
+        cast: castRows(vod.cast),
       });
       return { drama: merged, chapters: episodes };
     });
@@ -1320,6 +1429,7 @@ var JsSandbox = (function () {
     sourceNames: sourceNames,
     handles: handles,
     handlesDrama: handlesDrama,
+    supportsCast: supportsCast,
     handleRequest: handleRequest,
     handlePlay: handlePlay,
     render: render,
